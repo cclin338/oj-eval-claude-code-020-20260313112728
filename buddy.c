@@ -14,7 +14,8 @@ typedef struct free_block {
 static void *base_addr = NULL;
 static int total_pages = 0;
 static free_block_t *free_lists[MAXRANK + 1]; // free_lists[1] to free_lists[16]
-static int allocated_map[MAX_PAGES]; // Track allocated pages and their ranks
+static int allocated_ranks[MAX_PAGES]; // Track allocated pages and their ranks
+static int free_ranks[MAX_PAGES]; // Track free pages and their maximum rank
 
 // Helper: Get the size in pages for a given rank
 static inline int rank_to_pages(int rank) {
@@ -46,6 +47,25 @@ static inline int get_buddy_idx(int page_idx, int rank) {
     return page_idx ^ pages;
 }
 
+// Helper: Mark pages as free with a specific rank
+static inline void mark_free_pages(int page_idx, int rank) {
+    int pages = rank_to_pages(rank);
+    int i;
+    for (i = 0; i < pages; i++) {
+        free_ranks[page_idx + i] = rank;
+    }
+}
+
+// Helper: Mark pages as allocated with a specific rank
+static inline void mark_allocated_pages(int page_idx, int rank) {
+    allocated_ranks[page_idx] = rank;
+}
+
+// Helper: Clear allocated mark
+static inline void clear_allocated_pages(int page_idx) {
+    allocated_ranks[page_idx] = 0;
+}
+
 int init_page(void *p, int pgcount) {
     int i;
     base_addr = p;
@@ -56,9 +76,10 @@ int init_page(void *p, int pgcount) {
         free_lists[i] = NULL;
     }
 
-    // Initialize allocated map
+    // Initialize tracking arrays
     for (i = 0; i < MAX_PAGES; i++) {
-        allocated_map[i] = 0; // 0 means free
+        allocated_ranks[i] = 0;
+        free_ranks[i] = 0;
     }
 
     // Find the maximum rank that fits
@@ -79,6 +100,7 @@ int init_page(void *p, int pgcount) {
             free_block_t *fb = (free_block_t*)block;
             fb->next = free_lists[max_rank];
             free_lists[max_rank] = fb;
+            mark_free_pages(current_page, max_rank);
             current_page += pages_needed;
             remaining -= pages_needed;
         } else {
@@ -109,20 +131,22 @@ void *alloc_pages(int rank) {
     // Take a block from the free list
     free_block_t *block = free_lists[avail_rank];
     free_lists[avail_rank] = block->next;
+    int page_idx = addr_to_page_idx(block);
 
     // Split the block if needed
     while (avail_rank > rank) {
         avail_rank--;
         int pages = rank_to_pages(avail_rank);
-        void *buddy = (char*)block + pages * PAGE_SIZE;
+        int buddy_idx = page_idx + pages;
+        void *buddy = page_idx_to_addr(buddy_idx);
         free_block_t *fb = (free_block_t*)buddy;
         fb->next = free_lists[avail_rank];
         free_lists[avail_rank] = fb;
+        mark_free_pages(buddy_idx, avail_rank);
     }
 
     // Mark as allocated
-    int page_idx = addr_to_page_idx(block);
-    allocated_map[page_idx] = rank;
+    mark_allocated_pages(page_idx, rank);
 
     return block;
 }
@@ -134,31 +158,33 @@ int return_pages(void *p) {
     }
 
     int page_idx = addr_to_page_idx(p);
-    int rank = allocated_map[page_idx];
+    int rank = allocated_ranks[page_idx];
 
     // Check if page was allocated
     if (rank == 0) {
         return -EINVAL;
     }
 
-    // Mark as free
-    allocated_map[page_idx] = 0;
+    // Clear allocated mark
+    clear_allocated_pages(page_idx);
 
     // Try to merge with buddy
     while (rank < MAXRANK) {
         int buddy_idx = get_buddy_idx(page_idx, rank);
 
-        // Check if buddy is valid and free
+        // Check if buddy is valid
         if (buddy_idx < 0 || buddy_idx >= total_pages) break;
-        if (allocated_map[buddy_idx] != 0) break;
 
-        // Check if buddy is in the free list of the same rank
+        // Check if buddy is free and of the same rank
+        if (allocated_ranks[buddy_idx] != 0) break;
+        if (free_ranks[buddy_idx] != rank) break;
+
+        // Remove buddy from free list
         void *buddy_addr = page_idx_to_addr(buddy_idx);
         free_block_t **curr = &free_lists[rank];
         int found = 0;
         while (*curr) {
             if (*curr == (free_block_t*)buddy_addr) {
-                // Remove buddy from free list
                 *curr = (*curr)->next;
                 found = 1;
                 break;
@@ -180,6 +206,7 @@ int return_pages(void *p) {
     free_block_t *fb = (free_block_t*)p;
     fb->next = free_lists[rank];
     free_lists[rank] = fb;
+    mark_free_pages(page_idx, rank);
 
     return OK;
 }
@@ -191,31 +218,14 @@ int query_ranks(void *p) {
     }
 
     int page_idx = addr_to_page_idx(p);
-    int rank = allocated_map[page_idx];
 
     // If allocated, return its rank
-    if (rank > 0) {
-        return rank;
+    if (allocated_ranks[page_idx] > 0) {
+        return allocated_ranks[page_idx];
     }
 
-    // If not allocated, find the maximum rank it belongs to
-    // Check each free list to find which block contains this page
-    int max_rank = 1;
-    int r;
-    for (r = MAXRANK; r >= 1; r--) {
-        free_block_t *curr = free_lists[r];
-        int pages = rank_to_pages(r);
-        while (curr) {
-            int block_start_idx = addr_to_page_idx(curr);
-            int block_end_idx = block_start_idx + pages;
-            if (page_idx >= block_start_idx && page_idx < block_end_idx) {
-                if (r > max_rank) max_rank = r;
-            }
-            curr = curr->next;
-        }
-    }
-
-    return max_rank;
+    // If not allocated, return the free rank
+    return free_ranks[page_idx];
 }
 
 int query_page_counts(int rank) {
