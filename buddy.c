@@ -5,9 +5,10 @@
 #define PAGE_SIZE 4096
 #define MAX_PAGES 65536
 
-// Free list structure - each node is a free block
+// Free list structure - doubly linked for O(1) removal
 typedef struct free_block {
     struct free_block *next;
+    struct free_block *prev;
 } free_block_t;
 
 // Global state
@@ -16,6 +17,7 @@ static int total_pages = 0;
 static free_block_t *free_lists[MAXRANK + 1]; // free_lists[1] to free_lists[16]
 static int allocated_ranks[MAX_PAGES]; // Track allocated pages and their ranks
 static int free_ranks[MAX_PAGES]; // Track free pages and their maximum rank
+static free_block_t *block_pointers[MAX_PAGES]; // Direct pointer to free block for O(1) removal
 
 // Helper: Get the size in pages for a given rank
 static inline int rank_to_pages(int rank) {
@@ -48,11 +50,22 @@ static inline int get_buddy_idx(int page_idx, int rank) {
 }
 
 // Helper: Mark pages as free with a specific rank
-static inline void mark_free_pages(int page_idx, int rank) {
+static inline void mark_free_pages(int page_idx, int rank, free_block_t *block) {
     int pages = rank_to_pages(rank);
     int i;
     for (i = 0; i < pages; i++) {
         free_ranks[page_idx + i] = rank;
+        block_pointers[page_idx + i] = block;
+    }
+}
+
+// Helper: Clear free pages mark
+static inline void clear_free_pages(int page_idx, int rank) {
+    int pages = rank_to_pages(rank);
+    int i;
+    for (i = 0; i < pages; i++) {
+        free_ranks[page_idx + i] = 0;
+        block_pointers[page_idx + i] = NULL;
     }
 }
 
@@ -64,6 +77,31 @@ static inline void mark_allocated_pages(int page_idx, int rank) {
 // Helper: Clear allocated mark
 static inline void clear_allocated_pages(int page_idx) {
     allocated_ranks[page_idx] = 0;
+}
+
+// Helper: Add to doubly-linked free list
+static inline void add_to_free_list(int rank, int page_idx, void *p) {
+    free_block_t *block = (free_block_t*)p;
+    block->next = free_lists[rank];
+    block->prev = NULL;
+    if (free_lists[rank]) {
+        free_lists[rank]->prev = block;
+    }
+    free_lists[rank] = block;
+    mark_free_pages(page_idx, rank, block);
+}
+
+// Helper: Remove from doubly-linked free list - O(1)
+static inline void remove_from_free_list(int rank, int page_idx, free_block_t *block) {
+    if (block->prev) {
+        block->prev->next = block->next;
+    } else {
+        free_lists[rank] = block->next;
+    }
+    if (block->next) {
+        block->next->prev = block->prev;
+    }
+    clear_free_pages(page_idx, rank);
 }
 
 int init_page(void *p, int pgcount) {
@@ -80,6 +118,7 @@ int init_page(void *p, int pgcount) {
     for (i = 0; i < MAX_PAGES; i++) {
         allocated_ranks[i] = 0;
         free_ranks[i] = 0;
+        block_pointers[i] = NULL;
     }
 
     // Find the maximum rank that fits
@@ -97,10 +136,7 @@ int init_page(void *p, int pgcount) {
         int pages_needed = rank_to_pages(max_rank);
         if (pages_needed <= remaining) {
             void *block = page_idx_to_addr(current_page);
-            free_block_t *fb = (free_block_t*)block;
-            fb->next = free_lists[max_rank];
-            free_lists[max_rank] = fb;
-            mark_free_pages(current_page, max_rank);
+            add_to_free_list(max_rank, current_page, block);
             current_page += pages_needed;
             remaining -= pages_needed;
         } else {
@@ -130,8 +166,8 @@ void *alloc_pages(int rank) {
 
     // Take a block from the free list
     free_block_t *block = free_lists[avail_rank];
-    free_lists[avail_rank] = block->next;
     int page_idx = addr_to_page_idx(block);
+    remove_from_free_list(avail_rank, page_idx, block);
 
     // Split the block if needed
     while (avail_rank > rank) {
@@ -139,10 +175,7 @@ void *alloc_pages(int rank) {
         int pages = rank_to_pages(avail_rank);
         int buddy_idx = page_idx + pages;
         void *buddy = page_idx_to_addr(buddy_idx);
-        free_block_t *fb = (free_block_t*)buddy;
-        fb->next = free_lists[avail_rank];
-        free_lists[avail_rank] = fb;
-        mark_free_pages(buddy_idx, avail_rank);
+        add_to_free_list(avail_rank, buddy_idx, buddy);
     }
 
     // Mark as allocated
@@ -179,34 +212,23 @@ int return_pages(void *p) {
         if (allocated_ranks[buddy_idx] != 0) break;
         if (free_ranks[buddy_idx] != rank) break;
 
-        // Remove buddy from free list
-        void *buddy_addr = page_idx_to_addr(buddy_idx);
-        free_block_t **curr = &free_lists[rank];
-        int found = 0;
-        while (*curr) {
-            if (*curr == (free_block_t*)buddy_addr) {
-                *curr = (*curr)->next;
-                found = 1;
-                break;
-            }
-            curr = &(*curr)->next;
-        }
+        // Get buddy block pointer - O(1) lookup
+        free_block_t *buddy_block = block_pointers[buddy_idx];
+        if (!buddy_block) break;
 
-        if (!found) break;
+        // Remove buddy from free list - O(1) operation
+        remove_from_free_list(rank, buddy_idx, buddy_block);
 
         // Merge: use the lower address
         if (buddy_idx < page_idx) {
             page_idx = buddy_idx;
-            p = buddy_addr;
+            p = page_idx_to_addr(buddy_idx);
         }
         rank++;
     }
 
     // Add the merged block to free list
-    free_block_t *fb = (free_block_t*)p;
-    fb->next = free_lists[rank];
-    free_lists[rank] = fb;
-    mark_free_pages(page_idx, rank);
+    add_to_free_list(rank, page_idx, p);
 
     return OK;
 }
